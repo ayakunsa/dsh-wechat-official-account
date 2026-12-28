@@ -16,6 +16,8 @@ import { WeChatClient, WeChatApiError } from './wechat-api.js';
 const CRED_KEY = 'wechat-official-account/account';
 const PANEL_ID = 'wechat';
 const API_PREFIX = '/api/wechat';
+// 图片/视频素材走 JSON base64 上传，10MB 文件膨胀约 13.4MB，留足余量。
+const MAX_BODY_BYTES = 20 * 1024 * 1024;
 
 function readCredential(record) {
 	if (!record || record.kind !== 'api-key') return null;
@@ -30,6 +32,13 @@ function readCredential(record) {
 
 function createService(ctx) {
 	const credentials = ctx.credentials;
+	// 按凭据指纹缓存 WeChatClient，避免每次操作都重新获取 access_token。
+	let cachedClient = null;
+	let cachedFingerprint = '';
+
+	function fingerprintOf(record) {
+		return `${record?.kind || ''}\0${record?.key || ''}\0${record?.env?.WECHAT_APP_ID || ''}`;
+	}
 
 	async function config() {
 		const record = await credentials.readRecord(CRED_KEY);
@@ -47,8 +56,23 @@ function createService(ctx) {
 
 	async function withClient(fn) {
 		const record = await credentials.readRecord(CRED_KEY);
-		const client = clientFrom(record);
-		return fn(client);
+		const fp = fingerprintOf(record);
+		if (!cachedClient || cachedFingerprint !== fp) {
+			cachedClient = null;
+			cachedFingerprint = '';
+			cachedClient = clientFrom(record);
+			cachedFingerprint = fp;
+		}
+		try {
+			return await fn(cachedClient);
+		} catch (err) {
+			// access_token 被其他进程踢掉时自动强制刷新并重试一次。
+			if (err instanceof WeChatApiError && (err.errcode === 40001 || err.errcode === 42001)) {
+				await cachedClient.getAccessToken(true);
+				return fn(cachedClient);
+			}
+			throw err;
+		}
 	}
 
 	return {
@@ -89,11 +113,11 @@ function createService(ctx) {
 			if (!mediaId) throw new Error('缺少 mediaId。');
 			return withClient(c => c.materialDelete(mediaId));
 		},
-		async materialUpload({ filename, bytesBase64, type = 'image' }) {
+		async materialUpload({ filename, bytesBase64, type = 'image', description = '' }) {
 			if (!filename || !bytesBase64) throw new Error('缺少文件名或文件内容。');
 			const bytes = Buffer.from(bytesBase64, 'base64');
-			const ext = (filename.split('.').pop() || '').toLowerCase();
-			const fields = type === 'video' ? {} : {};
+			// 微信永久视频素材需要 description 字段；其他类型不传额外字段。
+			const fields = type === 'video' ? { description } : {};
 			return withClient(c => c.uploadMedia(type, filename, bytes, fields));
 		},
 		// 上传正文内嵌图片，返回可直接放进正文 HTML 的 url（不占素材库配额）。
@@ -201,6 +225,11 @@ export function apply(ctx) {
 	const service = createService(ctx);
 	ctx.provide('wechat', service);
 
+	const confirmProp = { type: 'boolean', description: '不可逆操作，必须显式传 true 才会执行。' };
+	const requireConfirm = (name, a = {}) => {
+		if (a.confirm !== true) throw new Error(`${name} 是不可逆操作，请显式传入 confirm: true。`);
+	};
+
 	// ---- Agent 工具：与面板共用同一服务对象 ----
 	const articleProps = {
 		title: { type: 'string', description: '文章标题（必填）。' },
@@ -256,6 +285,7 @@ export function apply(ctx) {
 					type: { type: 'string', enum: ['image', 'voice', 'thumb', 'video'], description: '素材类型，默认 image。' },
 					filename: { type: 'string', description: '文件名（含扩展名），例如 cover.jpg。' },
 					bytesBase64: { type: 'string', description: '文件内容的 Base64 编码字符串。' },
+					description: { type: 'string', description: '视频素材的标题与描述（type=video 时微信要求）。' },
 				},
 				required: ['filename', 'bytesBase64'],
 			},
@@ -264,14 +294,21 @@ export function apply(ctx) {
 		},
 		{
 			name: 'wechat_material_delete',
-			description: '删除微信公众号永久素材。需要 media_id。确认要删除后再调用，操作不可逆。',
+			description: '删除微信公众号永久素材。需要 media_id，且必须显式传 confirm: true，操作不可逆。',
 			parameters: {
 				type: 'object',
-				properties: { mediaId: { type: 'string', description: '要删除素材的 media_id。' } },
-				required: ['mediaId'],
+				properties: { mediaId: { type: 'string', description: '要删除素材的 media_id。' }, confirm: confirmProp },
+				required: ['mediaId', 'confirm'],
 			},
 			output: { schema: { type: 'object' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }] },
-			execute: a => service.materialDelete(a),
+			execute: a => { requireConfirm('wechat_material_delete', a); return service.materialDelete(a); },
+		},
+		{
+			name: 'wechat_material_count',
+			description: '查询公众号永久素材数量与配额。',
+			parameters: { type: 'object', properties: {} },
+			output: { schema: { type: 'object' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }] },
+			execute: () => service.materialCount(),
 		},
 		{
 			name: 'wechat_draft_list',
@@ -285,6 +322,13 @@ export function apply(ctx) {
 			},
 			output: { schema: { type: 'object' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }] },
 			execute: a => service.draftList(a),
+		},
+		{
+			name: 'wechat_draft_count',
+			description: '查询公众号草稿总数。',
+			parameters: { type: 'object', properties: {} },
+			output: { schema: { type: 'object' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }] },
+			execute: () => service.draftCount(),
 		},
 		{
 			name: 'wechat_draft_get',
@@ -339,25 +383,25 @@ export function apply(ctx) {
 		},
 		{
 			name: 'wechat_draft_delete',
-			description: '删除草稿。需要 media_id，确认要删除后再调用，操作不可逆。',
+			description: '删除草稿。需要 media_id，且必须显式传 confirm: true，操作不可逆。',
 			parameters: {
 				type: 'object',
-				properties: { mediaId: { type: 'string', description: '草稿 media_id。' } },
-				required: ['mediaId'],
+				properties: { mediaId: { type: 'string', description: '草稿 media_id。' }, confirm: confirmProp },
+				required: ['mediaId', 'confirm'],
 			},
 			output: { schema: { type: 'object' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }] },
-			execute: a => service.draftDelete(a),
+			execute: a => { requireConfirm('wechat_draft_delete', a); return service.draftDelete(a); },
 		},
 		{
 			name: 'wechat_publish',
-			description: '发布草稿到公众号。需要草稿的 media_id；发布后文章对外可见，请确认内容无误。',
+			description: '发布草稿到公众号。需要草稿的 media_id，且必须显式传 confirm: true；发布后文章对外可见。',
 			parameters: {
 				type: 'object',
-				properties: { mediaId: { type: 'string', description: '要发布的草稿 media_id。' } },
-				required: ['mediaId'],
+				properties: { mediaId: { type: 'string', description: '要发布的草稿 media_id。' }, confirm: confirmProp },
+				required: ['mediaId', 'confirm'],
 			},
 			output: { schema: { type: 'object' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }] },
-			execute: a => service.publish(a),
+			execute: a => { requireConfirm('wechat_publish', a); return service.publish(a); },
 		},
 		{
 			name: 'wechat_publish_list',
@@ -373,15 +417,22 @@ export function apply(ctx) {
 			execute: a => service.publishList(a),
 		},
 		{
+			name: 'wechat_publish_count',
+			description: '查询公众号已发布文章总数。',
+			parameters: { type: 'object', properties: {} },
+			output: { schema: { type: 'object' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }] },
+			execute: () => service.publishCount(),
+		},
+		{
 			name: 'wechat_publish_delete',
-			description: '删除已发布文章。需要 article_id，确认要删除后再调用，操作不可逆。',
+			description: '删除已发布文章。需要 article_id，且必须显式传 confirm: true，操作不可逆。',
 			parameters: {
 				type: 'object',
-				properties: { articleId: { type: 'string', description: '已发布文章的 article_id。' } },
-				required: ['articleId'],
+				properties: { articleId: { type: 'string', description: '已发布文章的 article_id。' }, confirm: confirmProp },
+				required: ['articleId', 'confirm'],
 			},
 			output: { schema: { type: 'object' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }] },
-			execute: a => service.publishDelete(a),
+			execute: a => { requireConfirm('wechat_publish_delete', a); return service.publishDelete(a); },
 		},
 	];
 	const disposers = tools.map(def => ctx.tools.register(def));
@@ -422,7 +473,7 @@ export function apply(ctx) {
 			let size = 0;
 			for await (const chunk of req) {
 				size += chunk.length;
-				if (size > 2 * 1024 * 1024) throw new Error('请求体超过 2MB 限制');
+				if (size > MAX_BODY_BYTES) throw new Error('请求体超过 20MB 限制');
 				chunks.push(chunk);
 			}
 			if (!chunks.length) return {};

@@ -1,9 +1,14 @@
 {
   "name": "@mysterycode-liwen/dsh-wechat-official-account",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": false,
   "type": "module",
   "description": "通过微信公众平台 API 管理公众号：素材、草稿、发布与账号状态。",
+  "scripts": {
+    "check": "node scripts/check-publish.mjs",
+    "test": "node scripts/smoke-test.mjs",
+    "prepublishOnly": "npm run check && npm test"
+  },
   "main": "./index.js",
   "exports": {
     ".": "./index.js",

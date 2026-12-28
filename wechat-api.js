@@ -4,6 +4,7 @@
  */
 
 const API_BASE = 'https://api.weixin.qq.com';
+const FETCH_TIMEOUT_MS = 15000;
 
 export class WeChatApiError extends Error {
 	constructor(message, errcode, payload) {
@@ -36,13 +37,45 @@ export class WeChatClient {
 		this.appSecret = appSecret;
 		this.fetch = fetchImpl;
 		this.tokenCache = { token: null, expiresAt: 0 };
+		this._tokenPromise = null;
+	}
+
+	/** 带超时与一次网络重试的 fetch，避免接口挂起让 UI 一直转圈。 */
+	async _fetch(url, init = {}) {
+		let lastErr;
+		for (let attempt = 0; attempt < 2; attempt++) {
+			try {
+				const signal = typeof AbortSignal !== 'undefined' && AbortSignal.timeout
+					? AbortSignal.timeout(FETCH_TIMEOUT_MS) : undefined;
+				return await this.fetch(url, signal ? { ...init, signal } : init);
+			} catch (err) {
+				lastErr = err;
+				if (attempt === 0) continue;
+				throw new WeChatApiError(`请求微信接口失败：${err?.message || String(err)}`, undefined, null);
+			}
+		}
+		throw lastErr;
+	}
+
+	async _json(res) {
+		try {
+			return await res.json();
+		} catch {
+			throw new WeChatApiError(`微信接口返回非 JSON 内容（HTTP ${res.status}）`, res.status);
+		}
 	}
 
 	async getAccessToken(force = false) {
 		if (!force && this.tokenCache.token && Date.now() < this.tokenCache.expiresAt) return this.tokenCache.token;
+		if (this._tokenPromise) return this._tokenPromise;
+		this._tokenPromise = this._fetchToken().finally(() => { this._tokenPromise = null; });
+		return this._tokenPromise;
+	}
+
+	async _fetchToken() {
 		const url = `${API_BASE}/cgi-bin/token?grant_type=client_credential&appid=${encodeURIComponent(this.appId)}&secret=${encodeURIComponent(this.appSecret)}`;
-		const res = await this.fetch(url);
-		const json = await res.json();
+		const res = await this._fetch(url);
+		const json = await this._json(res);
 		const err = normalizeError(json);
 		if (err) throw err;
 		if (!json.access_token) throw new WeChatApiError('获取 access_token 失败：响应中没有 access_token', undefined, json);
@@ -63,13 +96,8 @@ export class WeChatClient {
 			init.headers['Content-Type'] = 'application/json; charset=utf-8';
 			init.body = JSON.stringify(body);
 		}
-		const res = await this.fetch(url.toString(), init);
-		let json;
-		try {
-			json = await res.json();
-		} catch {
-			throw new WeChatApiError(`微信接口返回非 JSON 内容（HTTP ${res.status}）`, res.status);
-		}
+		const res = await this._fetch(url.toString(), init);
+		const json = await this._json(res);
 		const err = normalizeError(json);
 		if (err) throw err;
 		return json;
@@ -89,12 +117,12 @@ export class WeChatClient {
 		parts.push(typeof fileBytes === 'string' ? encoder.encode(fileBytes) : fileBytes);
 		parts.push(encoder.encode(`\r\n--${boundary}--\r\n`));
 		const body = Buffer.concat(parts.map(p => Buffer.from(p)));
-		const res = await this.fetch(url, {
+		const res = await this._fetch(url, {
 			method: 'POST',
 			headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
 			body,
 		});
-		const json = await res.json();
+		const json = await this._json(res);
 		const err = normalizeError(json);
 		if (err) throw err;
 		return json;
@@ -114,12 +142,12 @@ export class WeChatClient {
 			Buffer.from(fileBytes),
 			Buffer.from(encoder.encode(`\r\n--${boundary}--\r\n`)),
 		]);
-		const res = await this.fetch(url, {
+		const res = await this._fetch(url, {
 			method: 'POST',
 			headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
 			body,
 		});
-		const json = await res.json();
+		const json = await this._json(res);
 		const err = normalizeError(json);
 		if (err) throw err;
 		return json; // { url }
@@ -156,14 +184,6 @@ export class WeChatClient {
 	draftUpdate(mediaId, index, article) {
 		const articles = Array.isArray(article) ? article : [article];
 		return this.request('/cgi-bin/draft/update', { method: 'POST', body: { media_id: mediaId, index, articles } });
-	}
-	// 更新整篇多图文草稿：逐篇替换，返回最后一次的结果。
-	async draftUpdateArticles(mediaId, articles) {
-		let last = null;
-		for (let i = 0; i < articles.length; i++) {
-			last = await this.draftUpdate(mediaId, i, articles[i]);
-		}
-		return last || {};
 	}
 	draftDelete(mediaId) {
 		return this.request('/cgi-bin/draft/delete', { method: 'POST', body: { media_id: mediaId } });

@@ -345,6 +345,35 @@ window.__ModuleLoader__.load({
 			});
 		}
 
+		// 富文本白名单清洗：防止粘贴外部 HTML 带入脚本、事件属性或 javascript: 链接。
+		function sanitizeHtml(html) {
+			const src = String(html || '');
+			if (typeof DOMParser === 'undefined') return src;
+			const doc = new DOMParser().parseFromString(src, 'text/html');
+			const allow = new Set(['P', 'BR', 'DIV', 'SPAN', 'STRONG', 'B', 'EM', 'I', 'U', 'S', 'STRIKE',
+				'H1', 'H2', 'H3', 'H4', 'UL', 'OL', 'LI', 'BLOCKQUOTE', 'HR', 'A', 'IMG',
+				'TABLE', 'THEAD', 'TBODY', 'TR', 'TD', 'TH', 'FIGURE', 'FIGCAPTURE']);
+			const walk = node => {
+				for (const child of Array.from(node.children || [])) {
+					if (!allow.has(child.tagName)) { child.remove(); continue; }
+					for (const attr of Array.from(child.attributes)) {
+						const n = attr.name.toLowerCase();
+						const v = attr.value.trim();
+						const ok = (n === 'href' && child.tagName === 'A' && /^https?:\/\//i.test(v))
+							|| (n === 'src' && child.tagName === 'IMG' && /^https?:\/\//i.test(v))
+							|| (n === 'alt' && child.tagName === 'IMG')
+							|| (n === 'style' && !/expression|url\s*\(/i.test(v))
+							|| n === 'colspan' || n === 'rowspan';
+						if (!ok) child.removeAttribute(attr.name);
+					}
+					if (child.tagName === 'A') child.setAttribute('rel', 'noopener noreferrer');
+					walk(child);
+				}
+			};
+			walk(doc.body);
+			return doc.body.innerHTML;
+		}
+
 		// 所见即所得正文编辑器（contentEditable + execCommand，无外部依赖）。
 		// 父组件用 key={index} 强制切换文章时重新挂载，避免光标跳动。
 		function RichEditor({ value, onChange }) {
@@ -357,7 +386,7 @@ window.__ModuleLoader__.load({
 			}, []);
 
 			function sync() {
-				if (ref.current) onChange(ref.current.innerHTML);
+				if (ref.current) onChange(sanitizeHtml(ref.current.innerHTML));
 			}
 			function exec(cmd, arg) {
 				ref.current?.focus();
@@ -418,7 +447,8 @@ window.__ModuleLoader__.load({
 						onMouseDown: e => {
 							e.preventDefault();
 							const url = window.prompt('请输入链接地址（http/https）');
-							if (url) exec('createLink', url);
+							if (url && /^https?:\/\//i.test(url.trim())) exec('createLink', url.trim());
+							else if (url) window.alert('仅支持 http:// 或 https:// 链接。');
 						},
 					}, '🔗'),
 					h('button', {
@@ -658,9 +688,9 @@ window.__ModuleLoader__.load({
 										h('button', { type: 'button', className: 'wx-seg-btn' + (preview ? ' active' : ''), onClick: () => setPreview(true) }, '预览'),
 									),
 								),
-								preview
-									? h('div', { className: 'wx-preview', dangerouslySetInnerHTML: { __html: a.content || '<p style="opacity:.5">（暂无正文）</p>' } })
-									: h(RichEditor, { key: active, value: a.content, onChange: html => updateArticle(active, { content: html }) }),
+				preview
+					? h('div', { className: 'wx-preview', dangerouslySetInnerHTML: { __html: sanitizeHtml(a.content || '<p style="opacity:.5">（暂无正文）</p>') } })
+					: h(RichEditor, { key: active, value: a.content, onChange: html => updateArticle(active, { content: html }) }),
 							),
 						);
 					})(),
@@ -762,13 +792,16 @@ window.__ModuleLoader__.load({
 
 			function pickVault(entry) {
 				// AppID 是元数据（不脱敏），AppSecret 是真实值，仅留在内存后写入 Host 凭据记录。
-				const id = entry.appId || entry.appid || entry.username || '';
-				const secret = vaultRef.current.secretOf(entry);
+				// 加密桥不返回自定义 env，因此兼容把 AppID 写在 username 或 key 里的常见做法。
+				let id = entry.appId || entry.appid || entry.username || entry.env?.WECHAT_APP_ID || '';
+				let secret = vaultRef.current.secretOf(entry);
+				const combined = /^([^:\s]+):(.+)$/.exec(secret);
+				if (combined && !id) { id = combined[1]; secret = combined[2]; }
 				if (id) setAppId(id);
 				if (secret) setAppSecret(secret);
 				setVaultOpen(false);
 				setError('');
-				setMsg(id && secret ? '已从保险箱填入 AppID 与 AppSecret，请点击「保存凭据」生效。' : '该凭据缺少 AppID 或 AppSecret 字段，请补全后手动填写。');
+				setMsg(id && secret ? '已从保险箱填入 AppID 与 AppSecret，请点击「保存凭据」生效。' : '该凭据缺少 AppID（可填在「账号」字段）或 AppSecret，请补全后手动填写。');
 			}
 
 			async function save() {
@@ -949,7 +982,7 @@ window.__ModuleLoader__.load({
 `;
 
 		return {
-			inject: ['slots', 'layout', 'locale'],
+			inject: ['slots'],
 			apply(ctx) {
 				const cleanups = [];
 				cleanups.push(ctx.effect(() => {

@@ -4,11 +4,11 @@
 
 ## 功能
 
-- **素材管理**：图片等永久素材上传、列表、分页、删除。
+- **素材管理**：图片/语音/视频/缩略图等永久素材上传（含视频描述）、列表、分页、配额查询、删除（≤10MB 图片 / ≤2MB 语音，请求体上限 20MB）。
 - **草稿箱**：所见即所得富文本编辑、多图文（1–8 篇，可增删排序）、正文内图片上传（`/media/uploadimg`，不占素材库配额）、封面从永久图片素材选择、原文链接 / 显示封面 / 评论开关等完整微信字段；草稿新建、编辑、删除、发布。
 - **发布管理**：已发布文章列表与删除（需公众号开通「发布」权限）。
 - **账号设置**：可一键从侧边栏「凭据保险箱」**加密读取** AppID/AppSecret（无需手动抄写），也可手动填写；测试连接、清除凭据。
-- **Agent 工具**：14 个 `wechat_*` 工具，供智能体在对话中调用。
+- **Agent 工具**：17 个 `wechat_*` 工具，供智能体在对话中调用（含素材/草稿/发布配额统计与草稿正文读取）。
 
 ## 安装
 
@@ -38,7 +38,8 @@ install_bundle target=<本目录绝对路径>
 - AppID / AppSecret 由插件加密存入自身凭据库（非代码配置、不随代码分发）；如需从侧边栏「凭据保险箱」读取，走一次性 ECDH + AES-GCM 加密桥，真实密钥仅存保险箱 localStorage，Host 侧只拿到脱敏元数据。首次使用需在保险箱凭据的「可访问插件」中勾选「微信公众号」授权。
 - 所有写操作（删除、发布、上传）在 UI 中均需二次确认。
 - Host HTTP 写接口校验同源 Origin 与 `Content-Type: application/json`，防 CSRF。
-- Agent 工具的危险操作要求显式 `confirm: true`。
+- Agent 工具的危险操作（`wechat_material_delete`、`wechat_draft_delete`、`wechat_publish`、`wechat_publish_delete`）要求显式 `confirm: true`，否则直接拒绝。
+- 保险箱调用方标识（callerId）固定为 `dsh-wechat-official-account`，与已发布版本保持一致；修改它会导致用户已授权的凭据失配。`npm run check` 会校验包名一致性与该标识。
 
 ## 目录结构
 
@@ -55,8 +56,14 @@ icon.svg            侧栏图标
 ## 已知限制
 
 - 微信 `draft/update` 不能增删文章篇数；多图文整篇保存采用「新建草稿 + 删除旧草稿」，新草稿的 media_id 会变化。
-- 正文富文本基于 `document.execCommand`（浏览器已废弃 API，但仍被广泛支持）；粘贴外部样式可能带入额外 HTML，发布前请用「预览」检查。
+- 正文富文本基于 `document.execCommand`（浏览器已废弃 API，但仍被广泛支持）；粘贴的外部 HTML 会经白名单清洗（移除脚本、事件属性与危险链接），发布前仍建议用「预览」确认排版。
 - 面板改动后需刷新 DSH 界面才能加载新的 client 代码。
+
+## 开发校验
+
+```bash
+npm run check   # 发布前一致性校验（prepublishOnly 自动执行）
+```
 
 ## 许可
 
